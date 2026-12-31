@@ -298,16 +298,91 @@ jobs:
           if-no-files-found: error
 
   # --------------------------------------------------------------------------
+  # build-vfg-dml: MSVC + DXC build of vfg_dml_backend.dll + 15 .dxil shaders
+  # plus official DirectML 1.15.4 & ONNX Runtime DirectML 1.24.4 DLLs.
+  # --------------------------------------------------------------------------
+  build-vfg-dml:
+    needs: validate
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Setup MSVC x64 environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Fetch DirectML 1.15.4 & ONNX Runtime DirectML 1.24.4 NuGet packages
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "$env:RUNNER_TEMP\dml-deps" | Out-Null
+
+          $dmlZip = "$env:RUNNER_TEMP\dml-deps\dml.zip"
+          $ortZip = "$env:RUNNER_TEMP\dml-deps\ort.zip"
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ai.directml/1.15.4/microsoft.ai.directml.1.15.4.nupkg" -OutFile $dmlZip
+          Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/microsoft.ml.onnxruntime.directml/1.24.4/microsoft.ml.onnxruntime.directml.1.24.4.nupkg" -OutFile $ortZip
+
+          Expand-Archive -Path $dmlZip -DestinationPath "$env:RUNNER_TEMP\dml-deps\dml" -Force
+          Expand-Archive -Path $ortZip -DestinationPath "$env:RUNNER_TEMP\dml-deps\ort" -Force
+
+      - name: Build vfg_dml_backend.dll and compile HLSL shaders
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dmlRoot = "$env:RUNNER_TEMP\dml-deps\dml"
+          $ortRoot = "$env:RUNNER_TEMP\dml-deps\ort"
+          $stage   = "$env:GITHUB_WORKSPACE\dist-vfg-dml"
+
+          cmake -S vfg-dml-backend -B build-vfg-dml -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DDIRECTML_INCLUDE_DIR="$dmlRoot\include" `
+            -DORT_INCLUDE_DIR="$ortRoot\build\native\include"
+          cmake --build build-vfg-dml
+          cmake --install build-vfg-dml --prefix "$stage"
+
+          Copy-Item -Force "$dmlRoot\bin\x64-win\DirectML.dll" "$stage\vfg-dml\DirectML.dll"
+          Copy-Item -Force "$ortRoot\runtimes\win-x64\native\onnxruntime.dll" "$stage\vfg-dml\onnxruntime.dll"
+          Copy-Item -Force "$ortRoot\runtimes\win-x64\native\onnxruntime_providers_shared.dll" "$stage\vfg-dml\onnxruntime_providers_shared.dll"
+
+          $expected = @{
+            'DirectML.dll'                     = '9c9e6d822561c6c41b90e6994b3e8857cf1d66dbfb1e0c4c799c7c89b4e92da1'
+            'onnxruntime.dll'                  = 'e7eedec6a6f26dc39dc948276a75ef6d2bee3fff944d874ceed0bbd3b97bff40'
+            'onnxruntime_providers_shared.dll' = '265c8daf29637cb259cac8be9f08f2cd45f3883f0f0e4949cbfddd5b4cbec3b6'
+          }
+          foreach ($kv in $expected.GetEnumerator()) {
+            $actual = (Get-FileHash -Algorithm SHA256 "$stage\vfg-dml\$($kv.Key)").Hash.ToLowerInvariant()
+            if ($actual -ne $kv.Value) {
+              throw "SHA-256 mismatch for $($kv.Key): expected $($kv.Value), got $actual"
+            }
+          }
+          Get-ChildItem -Recurse "$stage\vfg-dml"
+
+      - name: Upload vfg-dml runtime artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: vfg-dml-runtime
+          path: dist-vfg-dml/vfg-dml/
+          retention-days: 7
+          if-no-files-found: error
+
+  # --------------------------------------------------------------------------
   # build-win: portable Windows x86_64 build in MSYS2 UCRT64.
   # --------------------------------------------------------------------------
   build-win:
-    needs: validate
+    needs: [validate, build-vfg-dml]
     runs-on: windows-latest
     defaults:
       run:
         shell: msys2 {0}
     steps:
       - uses: actions/checkout@v7
+
+      - name: Download vfg-dml runtime artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: vfg-dml-runtime
+          path: vfg-dml/
 
       - uses: msys2/setup-msys2@v2
         with:

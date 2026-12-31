@@ -425,6 +425,18 @@ cp -f "$root/shaders/crt-beam-sim.glsl" "$stage/portable_config/shaders/"
 cp -f "$root/packaging/win/mpv-ai.cmd" "$stage/mpv-ai.cmd"
 cp -f "$root/README.md" "$root/LICENSE.md" "$stage/"
 
+# Optional: stage Veyra-derived DirectML + HLSL VFG runtime (for RTX 30-series /
+# AMD GPUs) when VFG_DML_DIR is supplied or a sibling vfg-dml folder exists.
+vfg_dml_src="${VFG_DML_DIR:-}"
+if [ -z "$vfg_dml_src" ] && [ -d "$root/vfg-dml" ]; then
+    vfg_dml_src="$root/vfg-dml"
+fi
+if [ -n "$vfg_dml_src" ] && [ -d "$vfg_dml_src" ]; then
+    msg "Staging optional vfg-dml runtime from $vfg_dml_src"
+    mkdir -p "$stage/vfg-dml"
+    cp -rf "$vfg_dml_src/"* "$stage/vfg-dml/"
+fi
+
 # Use PKGBUILD's pinned pkgver so shallow tagless clones never degrade to a raw SHA.
 # shellcheck disable=SC2154
 zip_name="${pkgname}-${pkgver}-${pkgrel}-win64.zip"

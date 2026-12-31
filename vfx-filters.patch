@@ -6500,7 +6500,7 @@ new file mode 100644
 index 0000000000..7eefe919cc
 --- /dev/null
 +++ b/video/filter/vf_vfg.c
-@@ -0,0 +1,1359 @@
+@@ -0,0 +1,1360 @@
 +/*
 + * vf_vfg.c -- AI frame interpolation via NVIDIA VFX SDK VideoFrameGeneration
 + *
@@ -6808,7 +6808,8 @@ index 0000000000..7eefe919cc
 +    double out_fps = p->out_fps_eff > 0 ? p->out_fps_eff :
 +                     (p->src_fps > 0 ? p->k * p->src_fps : 0.0);
 +    mp_msg(f->log, MSGL_STATUS,
-+           "vfg-status: mode=active src=%.2f k=%d out=%.2f cost=%.1fms\n",
++           "vfg-status: mode=active backend=%s src=%.2f k=%d out=%.2f cost=%.1fms\n",
++           vfg_backend_name(p->vfg.backend),
 +           p->src_fps, p->k, out_fps,
 +           p->status_frames > 0 ? p->status_cost_ms / p->status_frames : 0.0);
 +    p->status_frames = 0;
@@ -8850,7 +8851,7 @@ new file mode 100644
 index 0000000000..23ae3c7370
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,642 @@
 +// video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation.
 +
@@ -8860,6 +8861,316 @@ index 0000000000..23ae3c7370
 +#include <cuda.h>
 +#include <stdio.h>
 +#include <string.h>
++#include <stdlib.h>
++
++#ifdef _WIN32
++#include <windows.h>
++#include <stdint.h>
++
++// Runtime-loaded C ABI matching vfg-dml-backend/include/vfg_dml_api.h (ABI v2).
++// Loaded via LoadLibraryW so mpv.exe still launches when DirectML/ORT DLLs are absent.
++#define VFG_DML_ABI_VERSION_EXPECTED 2
++
++typedef struct vfg_dml_config_rt {
++    uint32_t       abi_version;
++    const wchar_t *runtime_root;
++    uint32_t       width;
++    uint32_t       height;
++    uint32_t       format;
++    uint32_t       multiplier;
++    uint32_t       flow_resolution;
++    uint32_t       quality;
++    uint32_t       adapter_vendor;
++} vfg_dml_config_rt;
++
++typedef struct vfg_dml_shared_handles_rt {
++    void    *input_tex_handle;
++    uint64_t input_alloc_bytes;
++    void    *output_tex_handle;
++    uint64_t output_alloc_bytes;
++    void    *fence_handle;
++    uint32_t width;
++    uint32_t height;
++    uint32_t format;
++} vfg_dml_shared_handles_rt;
++
++typedef uint32_t (*pfn_vfg_dml_abi_version_t)(void);
++typedef int      (*pfn_vfg_dml_is_available_t)(const wchar_t *, uint32_t);
++typedef void    *(*pfn_vfg_dml_create_t)(const vfg_dml_config_rt *);
++typedef int      (*pfn_vfg_dml_get_shared_t)(void *, vfg_dml_shared_handles_rt *);
++typedef int      (*pfn_vfg_dml_capture_shared_t)(void *, uint32_t, int, uint64_t, uint64_t);
++typedef int      (*pfn_vfg_dml_generate_shared_t)(void *, uint32_t, uint32_t, uint32_t, int, uint64_t, uint64_t);
++typedef void     (*pfn_vfg_dml_reset_t)(void *);
++typedef void     (*pfn_vfg_dml_destroy_t)(void *);
++
++struct vfg_dml_state {
++    HMODULE lib;
++    void   *handle;
++    pfn_vfg_dml_abi_version_t     abi_version;
++    pfn_vfg_dml_is_available_t    is_available;
++    pfn_vfg_dml_create_t          create;
++    pfn_vfg_dml_get_shared_t      get_shared;
++    pfn_vfg_dml_capture_shared_t  capture_shared;
++    pfn_vfg_dml_generate_shared_t generate_shared;
++    pfn_vfg_dml_reset_t           reset;
++    pfn_vfg_dml_destroy_t         destroy;
++
++    CUexternalMemory    ext_in_mem;
++    CUexternalMemory    ext_out_mem;
++    CUmipmappedArray    in_mip;
++    CUmipmappedArray    out_mip;
++    CUarray             in_arr;
++    CUarray             out_arr;
++    CUexternalSemaphore ext_fence;
++    uint64_t            fence_val;
++    uint32_t            parity;
++    bool                has_pair;
++    const void         *last_src[2];
++    int                 last_pitch[2];
++};
++
++static HMODULE vfg_dml_load_dll(void)
++{
++    wchar_t exe[MAX_PATH];
++    DWORD n = GetModuleFileNameW(NULL, exe, MAX_PATH);
++    if (n > 0 && n < MAX_PATH) {
++        wchar_t *sep = wcsrchr(exe, L'\\');
++        if (sep) {
++            *sep = L'\0';
++            wchar_t cand[MAX_PATH];
++            _snwprintf(cand, MAX_PATH, L"%ls\\vfg-dml\\vfg_dml_backend.dll", exe);
++            HMODULE h = LoadLibraryExW(cand, NULL,
++                                       LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
++                                       LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++            if (h)
++                return h;
++            _snwprintf(cand, MAX_PATH, L"%ls\\vfg_dml_backend.dll", exe);
++            h = LoadLibraryExW(cand, NULL,
++                               LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
++                               LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);
++            if (h)
++                return h;
++        }
++    }
++    return LoadLibraryW(L"vfg_dml_backend.dll");
++}
++
++static void vfg_dml_destroy_state(struct vfg_dml_state *d)
++{
++    if (!d)
++        return;
++    if (d->in_mip)  cuMipmappedArrayDestroy(d->in_mip);
++    if (d->out_mip) cuMipmappedArrayDestroy(d->out_mip);
++    if (d->ext_in_mem)  cuDestroyExternalMemory(d->ext_in_mem);
++    if (d->ext_out_mem) cuDestroyExternalMemory(d->ext_out_mem);
++    if (d->ext_fence)   cuDestroyExternalSemaphore(d->ext_fence);
++    if (d->handle && d->destroy) d->destroy(d->handle);
++    if (d->lib) FreeLibrary(d->lib);
++    free(d);
++}
++
++static bool vfg_dml_import_shared(struct vfg_dml_state *d,
++                                  const vfg_dml_shared_handles_rt *sh,
++                                  int w, int h, int bits)
++{
++    CUDA_ARRAY3D_DESCRIPTOR arr_desc = {0};
++    arr_desc.Width = (size_t)w;
++    arr_desc.Height = (size_t)h;
++    arr_desc.Depth = 0;
++    arr_desc.Format = (bits == VFX_BITS_10) ? CU_AD_FORMAT_UNSIGNED_INT32
++                                            : CU_AD_FORMAT_UNSIGNED_INT8;
++    arr_desc.NumChannels = (bits == VFX_BITS_10) ? 1 : 4;
++    arr_desc.Flags = CUDA_ARRAY3D_SURFACE_LDST;
++
++    CUDA_EXTERNAL_MEMORY_HANDLE_DESC mem_in = {0};
++    mem_in.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
++    mem_in.handle.win32.handle = sh->input_tex_handle;
++    mem_in.size = sh->input_alloc_bytes;
++    mem_in.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
++    if (cuImportExternalMemory(&d->ext_in_mem, &mem_in) != CUDA_SUCCESS)
++        return false;
++
++    CUDA_EXTERNAL_MEMORY_HANDLE_DESC mem_out = {0};
++    mem_out.type = CU_EXTERNAL_MEMORY_HANDLE_TYPE_D3D12_RESOURCE;
++    mem_out.handle.win32.handle = sh->output_tex_handle;
++    mem_out.size = sh->output_alloc_bytes;
++    mem_out.flags = CUDA_EXTERNAL_MEMORY_DEDICATED;
++    if (cuImportExternalMemory(&d->ext_out_mem, &mem_out) != CUDA_SUCCESS)
++        return false;
++
++    CUDA_EXTERNAL_MEMORY_MIPMAPPED_ARRAY_DESC mip_desc = {0};
++    mip_desc.offset = 0;
++    mip_desc.arrayDesc = arr_desc;
++    mip_desc.numLevels = 1;
++    if (cuExternalMemoryGetMappedMipmappedArray(&d->in_mip, d->ext_in_mem, &mip_desc) != CUDA_SUCCESS ||
++        cuMipmappedArrayGetLevel(&d->in_arr, d->in_mip, 0) != CUDA_SUCCESS)
++        return false;
++    if (cuExternalMemoryGetMappedMipmappedArray(&d->out_mip, d->ext_out_mem, &mip_desc) != CUDA_SUCCESS ||
++        cuMipmappedArrayGetLevel(&d->out_arr, d->out_mip, 0) != CUDA_SUCCESS)
++        return false;
++
++    CUDA_EXTERNAL_SEMAPHORE_HANDLE_DESC sem_desc = {0};
++    sem_desc.type = CU_EXTERNAL_SEMAPHORE_HANDLE_TYPE_D3D12_FENCE;
++    sem_desc.handle.win32.handle = sh->fence_handle;
++    if (cuImportExternalSemaphore(&d->ext_fence, &sem_desc) != CUDA_SUCCESS)
++        return false;
++
++    return true;
++}
++
++static bool vfg_dml_try_init(struct vfg_context *c)
++{
++    struct vfg_dml_state *d = calloc(1, sizeof(*d));
++    if (!d)
++        return false;
++    d->lib = vfg_dml_load_dll();
++    if (!d->lib) {
++        fprintf(stderr, "VFG: DirectML fallback DLL (vfg_dml_backend.dll) not found\n");
++        free(d);
++        return false;
++    }
++    d->abi_version     = (pfn_vfg_dml_abi_version_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_abi_version");
++    d->is_available    = (pfn_vfg_dml_is_available_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_is_available");
++    d->create          = (pfn_vfg_dml_create_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_create");
++    d->get_shared      = (pfn_vfg_dml_get_shared_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_get_shared_handles");
++    d->capture_shared  = (pfn_vfg_dml_capture_shared_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_capture_shared");
++    d->generate_shared = (pfn_vfg_dml_generate_shared_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_generate_shared");
++    d->reset           = (pfn_vfg_dml_reset_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_reset");
++    d->destroy         = (pfn_vfg_dml_destroy_t)(uintptr_t)GetProcAddress(d->lib, "vfg_dml_destroy");
++
++    if (!d->abi_version || !d->is_available || !d->create || !d->get_shared ||
++        !d->capture_shared || !d->generate_shared || !d->destroy ||
++        d->abi_version() != VFG_DML_ABI_VERSION_EXPECTED) {
++        fprintf(stderr, "VFG: DirectML fallback ABI mismatch or missing exports\n");
++        vfg_dml_destroy_state(d);
++        return false;
++    }
++
++    uint32_t quality = (c->mode == VFG_MODE_HIGH) ? 2u : 1u;
++    if (!d->is_available(NULL, quality)) {
++        fprintf(stderr, "VFG: DirectML fallback runtime/shaders/model unavailable (quality=%u)\n", quality);
++        vfg_dml_destroy_state(d);
++        return false;
++    }
++
++    vfg_dml_config_rt cfg = {0};
++    cfg.abi_version = VFG_DML_ABI_VERSION_EXPECTED;
++    cfg.runtime_root = NULL;
++    cfg.width = (uint32_t)c->in_w;
++    cfg.height = (uint32_t)c->in_h;
++    cfg.format = (c->bits == VFX_BITS_10) ? 1u : 0u;
++    cfg.multiplier = (uint32_t)(c->multiplier >= VFG_MULT_MIN ? c->multiplier : 2);
++    cfg.flow_resolution = 540u;
++    cfg.quality = quality;
++    cfg.adapter_vendor = 0x10DEu;
++
++    d->handle = d->create(&cfg);
++    if (!d->handle) {
++        fprintf(stderr, "VFG: DirectML fallback backend init failed\n");
++        vfg_dml_destroy_state(d);
++        return false;
++    }
++
++    vfg_dml_shared_handles_rt sh = {0};
++    if (!d->get_shared(d->handle, &sh) || !vfg_dml_import_shared(d, &sh, c->in_w, c->in_h, c->bits)) {
++        fprintf(stderr, "VFG: DirectML zero-copy CUDA<->D3D12 interop setup failed\n");
++        vfg_dml_destroy_state(d);
++        return false;
++    }
++
++    c->dml = d;
++    c->backend = VFG_BACKEND_DML;
++    c->ready = true;
++    fprintf(stderr, "VFG: DirectML fallback active (%dx%d quality=%u k=%d zero-copy D3D12<->CUDA)\n",
++            c->in_w, c->in_h, quality, c->multiplier);
++    return true;
++}
++
++static bool vfg_dml_push_slot(struct vfg_context *c, struct vfg_dml_state *d,
++                              const void *src_ptr, int src_pitch,
++                              uint32_t parity, int reset)
++{
++    CUDA_MEMCPY2D cp = {0};
++    cp.srcMemoryType = CU_MEMORYTYPE_DEVICE;
++    cp.srcDevice = (CUdeviceptr)src_ptr;
++    cp.srcPitch = (size_t)src_pitch;
++    cp.dstMemoryType = CU_MEMORYTYPE_ARRAY;
++    cp.dstArray = d->in_arr;
++    cp.WidthInBytes = (size_t)c->in_w * 4u;
++    cp.Height = (size_t)c->in_h;
++    if (cuMemcpy2DAsync(&cp, c->stream) != CUDA_SUCCESS)
++        return false;
++
++    uint64_t wait_val = ++d->fence_val;
++    uint64_t sig_val  = ++d->fence_val;
++    CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sig = {0};
++    sig.params.fence.value = wait_val;
++    if (cuSignalExternalSemaphoresAsync(&d->ext_fence, &sig, 1, c->stream) != CUDA_SUCCESS)
++        return false;
++    if (!d->capture_shared(d->handle, parity, reset, wait_val, sig_val))
++        return false;
++    CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wt = {0};
++    wt.params.fence.value = sig_val;
++    if (cuWaitExternalSemaphoresAsync(&d->ext_fence, &wt, 1, c->stream) != CUDA_SUCCESS)
++        return false;
++    return true;
++}
++
++static bool vfg_dml_set_inputs(struct vfg_context *c,
++                               void *src0_ptr, int src0_pitch,
++                               void *src1_ptr, int src1_pitch)
++{
++    struct vfg_dml_state *d = (struct vfg_dml_state *)c->dml;
++    if (!d)
++        return false;
++    if (!d->has_pair) {
++        if (!vfg_dml_push_slot(c, d, src0_ptr, src0_pitch, 0u, 1) ||
++            !vfg_dml_push_slot(c, d, src1_ptr, src1_pitch, 1u, 1))
++            return false;
++        d->parity = 1u;
++        d->has_pair = true;
++    } else if (d->last_src[1] != src1_ptr || d->last_pitch[1] != src1_pitch) {
++        uint32_t next_parity = d->parity ^ 1u;
++        if (!vfg_dml_push_slot(c, d, src1_ptr, src1_pitch, next_parity, 0))
++            return false;
++        d->parity = next_parity;
++    }
++    d->last_src[0] = src0_ptr; d->last_pitch[0] = src0_pitch;
++    d->last_src[1] = src1_ptr; d->last_pitch[1] = src1_pitch;
++    return true;
++}
++
++static bool vfg_dml_process_frame(struct vfg_context *c, int frame_index,
++                                  void *dst_ptr, int dst_pitch)
++{
++    struct vfg_dml_state *d = (struct vfg_dml_state *)c->dml;
++    if (!d)
++        return false;
++    uint64_t wait_val = ++d->fence_val;
++    uint64_t sig_val  = ++d->fence_val;
++    CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sig = {0};
++    sig.params.fence.value = wait_val;
++    if (cuSignalExternalSemaphoresAsync(&d->ext_fence, &sig, 1, c->stream) != CUDA_SUCCESS)
++        return false;
++    if (!d->generate_shared(d->handle, d->parity, (uint32_t)frame_index,
++                            (uint32_t)c->multiplier, 0, wait_val, sig_val))
++        return false;
++    CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wt = {0};
++    wt.params.fence.value = sig_val;
++    if (cuWaitExternalSemaphoresAsync(&d->ext_fence, &wt, 1, c->stream) != CUDA_SUCCESS)
++        return false;
++
++    CUDA_MEMCPY2D cp = {0};
++    cp.srcMemoryType = CU_MEMORYTYPE_ARRAY;
++    cp.srcArray = d->out_arr;
++    cp.dstMemoryType = CU_MEMORYTYPE_DEVICE;
++    cp.dstDevice = (CUdeviceptr)dst_ptr;
++    cp.dstPitch = (size_t)dst_pitch;
++    cp.WidthInBytes = (size_t)c->in_w * 4u;
++    cp.Height = (size_t)c->in_h;
++    return cuMemcpy2DAsync(&cp, c->stream) == CUDA_SUCCESS;
++}
++#endif
 +
 +#define VFG_INPUT0_IMAGE  "SrcImage0"
 +#define VFG_INPUT1_IMAGE  "SrcImage1"
@@ -8972,14 +9283,26 @@ index 0000000000..23ae3c7370
 +        if (ret == 0) {
 +            loaded = true;
 +        } else {
++            c->last_load_err = ret;
 +            fprintf(stderr, "VFG: Load failed (%d) mode=%d %dx%d bits=%d%s\n",
 +                    ret, c->mode, in_w, in_h, c->bits,
-+                    t + 1 < n_modes ? " - trying next mode" : "");
++                    (ret != VFG_ERR_UNSUPPORTED_GPU && t + 1 < n_modes) ? " - trying next mode" : "");
 +            pfn_NvVFX_DestroyEffect(c->handle);
 +            c->handle = NULL;
++            if (ret == VFG_ERR_UNSUPPORTED_GPU)
++                break;
 +        }
 +    }
 +    if (!loaded) {
++#ifdef _WIN32
++        if (c->last_load_err == VFG_ERR_UNSUPPORTED_GPU) {
++            fprintf(stderr, "VFG: nvvfx returned %d (Ampere/SM86 unsupported) -- trying DirectML fallback\n",
++                    c->last_load_err);
++            c->mode = mode;
++            if (vfg_dml_try_init(c))
++                return true;
++        }
++#endif
 +        vfg_destroy(c);
 +        return false;
 +    }
@@ -9005,7 +9328,7 @@ index 0000000000..23ae3c7370
 +
 +bool vfg_set_multiplier(struct vfg_context *c, int multiplier)
 +{
-+    if (!c->handle || !c->ready)
++    if (!c->ready || (c->backend == VFG_BACKEND_NVVFX && !c->handle))
 +        return false;
 +    if (multiplier != 0 && (multiplier < VFG_MULT_MIN || multiplier > VFG_MULT_MAX)) {
 +        fprintf(stderr, "VFG: FrameMultiplier %d out of range (0, %d..%d)\n",
@@ -9018,7 +9341,13 @@ index 0000000000..23ae3c7370
 +
 +bool vfg_set_scene_cut(struct vfg_context *c, bool scene_cut)
 +{
-+    if (!c->handle || !c->ready)
++    if (!c->ready)
++        return false;
++    if (c->backend == VFG_BACKEND_DML) {
++        c->scene_cut = scene_cut;
++        return true;
++    }
++    if (!c->handle)
 +        return false;
 +    int ret = pfn_NvVFX_SetU32(c->handle, "AutomaticShotChangeDetectionEnabled",
 +                               scene_cut ? 1u : 0u);
@@ -9034,6 +9363,10 @@ index 0000000000..23ae3c7370
 +{
 +    if (!c->ready || !src0_ptr || !src1_ptr)
 +        return false;
++#ifdef _WIN32
++    if (c->backend == VFG_BACKEND_DML)
++        return vfg_dml_set_inputs(c, src0_ptr, src0_pitch, src1_ptr, src1_pitch);
++#endif
 +
 +    if (c->bound_src[0] != src0_ptr || c->bound_pitch[0] != src0_pitch) {
 +        if (!init_view(&c->src_view[0], c->in_w, c->in_h, src0_pitch,
@@ -9087,6 +9420,10 @@ index 0000000000..23ae3c7370
 +                frame_index, c->multiplier - 1);
 +        return false;
 +    }
++#ifdef _WIN32
++    if (c->backend == VFG_BACKEND_DML)
++        return vfg_dml_process_frame(c, frame_index, dst_ptr, dst_pitch);
++#endif
 +    if (!bind_dst(c, dst_ptr, dst_pitch))
 +        return false;
 +
@@ -9104,6 +9441,8 @@ index 0000000000..23ae3c7370
 +bool vfg_process_timestep(struct vfg_context *c, float t,
 +                          void *dst_ptr, int dst_pitch)
 +{
++    if (c->backend == VFG_BACKEND_DML)
++        return false; // DML fallback supports integer multipliers (k=2..8).
 +    if (!c->ready || !pfn_NvVFX_SetF32)
 +        return false;
 +    if (!(t > 0.0f)) t = 1e-4f;
@@ -9128,10 +9467,21 @@ index 0000000000..23ae3c7370
 +    return true;
 +}
 +
++const char *vfg_backend_name(enum vfg_backend backend)
++{
++    return backend == VFG_BACKEND_DML ? "dml" : "nvvfx";
++}
++
 +void vfg_destroy(struct vfg_context *c)
 +{
 +    if (c->stream)
 +        cuStreamSynchronize(c->stream);
++#ifdef _WIN32
++    if (c->dml) {
++        vfg_dml_destroy_state((struct vfg_dml_state *)c->dml);
++        c->dml = NULL;
++    }
++#endif
 +    if (c->handle) {
 +        pfn_NvVFX_DestroyEffect(c->handle);
 +        c->handle = NULL;
@@ -9149,7 +9499,7 @@ new file mode 100644
 index 0000000000..230b3f6e0d
 --- /dev/null
 +++ b/video/filter/vfg_proc.h
-@@ -0,0 +1,51 @@
+@@ -0,0 +1,63 @@
 +// video/filter/vfg_proc.h
 +// VFG (NVIDIA VFX SDK VideoFrameGeneration) engine wrapper.
 +#pragma once
@@ -9164,10 +9514,20 @@ index 0000000000..230b3f6e0d
 +    VFG_MODE_HIGH   = 2,
 +};
 +
++enum vfg_backend {
++    VFG_BACKEND_NVVFX = 0,
++    VFG_BACKEND_DML   = 1,
++};
++
++#define VFG_ERR_UNSUPPORTED_GPU (-1999)
++
 +#define VFG_MULT_MIN 2
 +#define VFG_MULT_MAX 8
 +
 +struct vfg_context {
++    enum vfg_backend backend;
++    int              last_load_err;
++    void            *dml;          // optional Windows DirectML/ONNX fallback state
 +    void            *handle;
 +    struct NvCVImage src_view[2];
 +    struct NvCVImage dst_view;
@@ -9199,6 +9559,8 @@ index 0000000000..230b3f6e0d
 +
 +bool vfg_process(struct vfg_context *c, int frame_index,
 +                 void *dst_ptr, int dst_pitch);
++
++const char *vfg_backend_name(enum vfg_backend backend);
 +
 +void vfg_destroy(struct vfg_context *c);
 diff --git a/video/filter/vfx_loader.c b/video/filter/vfx_loader.c
