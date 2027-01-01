@@ -3,7 +3,7 @@ __pycache__/
 .pytest_cache/
 .ruff_cache/
 pkg/
-src/
+/src/
 *.pkg.tar.zst
 *.pkg.tar.xz
 *.pkg.tar
