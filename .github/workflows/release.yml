@@ -343,6 +343,13 @@ jobs:
           cmake --build build-vfg-dml
           cmake --install build-vfg-dml --prefix "$stage"
 
+          cmake -S vfg-dml-frontend -B build-vfg-frontend -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
+            -DDIRECTML_INCLUDE_DIR="$dmlRoot\include" `
+            -DORT_INCLUDE_DIR="$ortRoot\build\native\include"
+          cmake --build build-vfg-frontend
+          cmake --install build-vfg-frontend --prefix "$stage\vfg-dml"
+
           Copy-Item -Force "$dmlRoot\bin\x64-win\DirectML.dll" "$stage\vfg-dml\DirectML.dll"
           Copy-Item -Force "$ortRoot\runtimes\win-x64\native\onnxruntime.dll" "$stage\vfg-dml\onnxruntime.dll"
           Copy-Item -Force "$ortRoot\runtimes\win-x64\native\onnxruntime_providers_shared.dll" "$stage\vfg-dml\onnxruntime_providers_shared.dll"

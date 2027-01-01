@@ -436,6 +436,9 @@ if [ -n "$vfg_dml_src" ] && [ -d "$vfg_dml_src" ]; then
     msg "Staging optional vfg-dml runtime from $vfg_dml_src"
     mkdir -p "$stage/vfg-dml"
     cp -rf "$vfg_dml_src/"* "$stage/vfg-dml/"
+    if [ -f "$stage/vfg-dml/mpv-vfg-d3d12.exe" ]; then
+        mv -f "$stage/vfg-dml/mpv-vfg-d3d12.exe" "$stage/mpv-vfg-d3d12.exe"
+    fi
 fi
 
 # Use PKGBUILD's pinned pkgver so shallow tagless clones never degrade to a raw SHA.
