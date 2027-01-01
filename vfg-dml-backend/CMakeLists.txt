@@ -129,6 +129,7 @@ target_link_libraries(vfg_dml_backend PRIVATE
   dxgi
   d3dcompiler
   ole32
+  bcrypt
 )
 
 install(TARGETS vfg_dml_backend
