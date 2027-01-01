@@ -69,7 +69,11 @@ fs::path findFirstFile(std::initializer_list<fs::path> candidates) {
     return {};
 }
 
-fs::path appVfgDmlDir() { return runtime::applicationRoot() / L"runtime" / L"vfg-dml"; }
+fs::path appVfgDmlDir() {
+    const fs::path direct = runtime::applicationRoot() / L"vfg-dml";
+    if (regularFile(direct / L"DirectML.dll")) return direct;
+    return runtime::applicationRoot() / L"runtime" / L"vfg-dml";
+}
 fs::path appNvidiaVfgDir() { return runtime::applicationRoot() / L"runtime" / L"nvidia-vfg"; }
 fs::path appAmdVfgDir() { return runtime::applicationRoot() / L"runtime" / L"amd-vfg"; }
 fs::path userAmdVfgDir() { return runtime::userDataDirectory() / L"components" / L"amd-vfg"; }

@@ -140,10 +140,18 @@ VFG_DML_API uint32_t vfg_dml_abi_version(void) {
 
 VFG_DML_API int vfg_dml_is_available(const wchar_t* runtime_root, uint32_t quality) {
     const std::wstring root = runtime_root ? std::wstring(runtime_root) : std::wstring();
-    if (quality == VFG_DML_QUALITY_MEDIUM) {
-        return veyra::pipeline::VfgAmdDmlBackend::mediumRuntimeAvailable(root) ? 1 : 0;
+    const bool hasRt = veyra::pipeline::VfgAmdDmlBackend::dmlRuntimeAvailable();
+    const bool hasModel = veyra::pipeline::VfgAmdDmlBackend::modelDllAvailable(root);
+    const bool hasShaders = (quality == VFG_DML_QUALITY_MEDIUM)
+                                ? veyra::pipeline::VfgAmdDmlBackend::mediumShadersAvailable()
+                                : veyra::pipeline::VfgAmdDmlBackend::shadersAvailable();
+    if (!hasRt || !hasModel || !hasShaders) {
+        veyra::log::error("c-api",
+            std::format("is_available(quality={}) false: dmlRuntime={} modelDll={} shaders={}",
+                        quality, hasRt ? 1 : 0, hasModel ? 1 : 0, hasShaders ? 1 : 0));
+        return 0;
     }
-    return veyra::pipeline::VfgAmdDmlBackend::runtimeAvailable(root) ? 1 : 0;
+    return 1;
 }
 
 VFG_DML_API vfg_dml_handle* vfg_dml_create(const vfg_dml_config* cfg) {
