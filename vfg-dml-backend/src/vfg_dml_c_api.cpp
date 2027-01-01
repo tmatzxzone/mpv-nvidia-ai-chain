@@ -29,6 +29,7 @@ struct vfg_dml_handle {
     ComPtr<ID3D12Fence> fence;
     HANDLE fenceEvent = nullptr;
     UINT64 fenceValue = 0;
+    UINT64 lastLocalFence = 0;
 
     ComPtr<ID3D12Resource> inputTex;
     ComPtr<ID3D12Resource> outputTex;
@@ -86,6 +87,11 @@ struct vfg_dml_handle {
     }
 
     bool resetCmdList() {
+        if (lastLocalFence > 0 && fence && fenceEvent &&
+            fence->GetCompletedValue() < lastLocalFence) {
+            if (FAILED(fence->SetEventOnCompletion(lastLocalFence, fenceEvent))) return false;
+            if (WaitForSingleObject(fenceEvent, 5000) != WAIT_OBJECT_0) return false;
+        }
         if (FAILED(alloc->Reset())) return false;
         return SUCCEEDED(list->Reset(alloc.Get(), nullptr));
     }
@@ -401,6 +407,7 @@ VFG_DML_API int vfg_dml_capture_shared(vfg_dml_handle* h,
     h->queue->ExecuteCommandLists(1, lists);
     if (signal_fence_value > 0 && FAILED(h->queue->Signal(h->fence.Get(), signal_fence_value)))
         return 0;
+    h->lastLocalFence = signal_fence_value;
     return 1;
 }
 
@@ -411,19 +418,40 @@ VFG_DML_API int vfg_dml_generate_shared(vfg_dml_handle* h,
                                         int reset,
                                         uint64_t wait_fence_value,
                                         uint64_t signal_fence_value) {
-    if (!h || parity > 1 || !h->sharedOutputHandle || !h->sharedFenceHandle) return 0;
-    if (wait_fence_value > 0 && FAILED(h->queue->Wait(h->fence.Get(), wait_fence_value)))
+    if (!h || parity > 1 || !h->sharedOutputHandle || !h->sharedFenceHandle) {
+        veyra::log::error("c-api", "generate_shared: invalid handle/args");
         return 0;
-    if (!h->backend.generate(parity, subframe, multiplier, reset != 0)) return 0;
-    if (!h->resetCmdList()) return 0;
+    }
+    if (wait_fence_value > 0 && FAILED(h->queue->Wait(h->fence.Get(), wait_fence_value))) {
+        veyra::log::error("c-api", "generate_shared: queue->Wait failed");
+        return 0;
+    }
+    if (!h->backend.generate(parity, subframe, multiplier, reset != 0)) {
+        veyra::log::error("c-api", "generate_shared: backend.generate failed");
+        return 0;
+    }
+    if (!h->resetCmdList()) {
+        veyra::log::error("c-api", "generate_shared: resetCmdList failed");
+        return 0;
+    }
     barrier(h->list.Get(), h->outputTex.Get(), D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     const bool ok = h->backend.copyOutput(h->list.Get(), h->outputTex.Get(), parity, reset != 0);
     barrier(h->list.Get(), h->outputTex.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON);
-    if (!ok || FAILED(h->list->Close())) return 0;
+    if (!ok) {
+        veyra::log::error("c-api", "generate_shared: backend.copyOutput failed");
+        return 0;
+    }
+    if (FAILED(h->list->Close())) {
+        veyra::log::error("c-api", "generate_shared: list->Close failed");
+        return 0;
+    }
     ID3D12CommandList* lists[] = { h->list.Get() };
     h->queue->ExecuteCommandLists(1, lists);
-    if (signal_fence_value > 0 && FAILED(h->queue->Signal(h->fence.Get(), signal_fence_value)))
+    if (signal_fence_value > 0 && FAILED(h->queue->Signal(h->fence.Get(), signal_fence_value))) {
+        veyra::log::error("c-api", "generate_shared: queue->Signal failed");
         return 0;
+    }
+    h->lastLocalFence = signal_fence_value;
     return 1;
 }
 
