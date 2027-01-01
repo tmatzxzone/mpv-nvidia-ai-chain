@@ -8851,7 +8851,7 @@ new file mode 100644
 index 0000000000..23ae3c7370
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,642 @@
+@@ -0,0 +1,667 @@
 +// video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation.
 +
@@ -9098,21 +9098,32 @@ index 0000000000..23ae3c7370
 +    cp.dstArray = d->in_arr;
 +    cp.WidthInBytes = (size_t)c->in_w * 4u;
 +    cp.Height = (size_t)c->in_h;
-+    if (cuMemcpy2DAsync(&cp, c->stream) != CUDA_SUCCESS)
++    CUresult cr = cuMemcpy2DAsync(&cp, c->stream);
++    if (cr != CUDA_SUCCESS) {
++        fprintf(stderr, "VFG-DML: push cuMemcpy2DAsync failed (%d)\n", (int)cr);
 +        return false;
++    }
 +
 +    uint64_t wait_val = ++d->fence_val;
 +    uint64_t sig_val  = ++d->fence_val;
 +    CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sig = {0};
 +    sig.params.fence.value = wait_val;
-+    if (cuSignalExternalSemaphoresAsync(&d->ext_fence, &sig, 1, c->stream) != CUDA_SUCCESS)
++    cr = cuSignalExternalSemaphoresAsync(&d->ext_fence, &sig, 1, c->stream);
++    if (cr != CUDA_SUCCESS) {
++        fprintf(stderr, "VFG-DML: push cuSignalExternalSemaphoresAsync failed (%d)\n", (int)cr);
 +        return false;
-+    if (!d->capture_shared(d->handle, parity, reset, wait_val, sig_val))
++    }
++    if (!d->capture_shared(d->handle, parity, reset, wait_val, sig_val)) {
++        fprintf(stderr, "VFG-DML: capture_shared(parity=%u reset=%d) failed\n", parity, reset);
 +        return false;
++    }
 +    CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wt = {0};
 +    wt.params.fence.value = sig_val;
-+    if (cuWaitExternalSemaphoresAsync(&d->ext_fence, &wt, 1, c->stream) != CUDA_SUCCESS)
++    cr = cuWaitExternalSemaphoresAsync(&d->ext_fence, &wt, 1, c->stream);
++    if (cr != CUDA_SUCCESS) {
++        fprintf(stderr, "VFG-DML: push cuWaitExternalSemaphoresAsync failed (%d)\n", (int)cr);
 +        return false;
++    }
 +    return true;
 +}
 +
@@ -9150,15 +9161,24 @@ index 0000000000..23ae3c7370
 +    uint64_t sig_val  = ++d->fence_val;
 +    CUDA_EXTERNAL_SEMAPHORE_SIGNAL_PARAMS sig = {0};
 +    sig.params.fence.value = wait_val;
-+    if (cuSignalExternalSemaphoresAsync(&d->ext_fence, &sig, 1, c->stream) != CUDA_SUCCESS)
++    CUresult cr = cuSignalExternalSemaphoresAsync(&d->ext_fence, &sig, 1, c->stream);
++    if (cr != CUDA_SUCCESS) {
++        fprintf(stderr, "VFG-DML: gen cuSignalExternalSemaphoresAsync failed (%d)\n", (int)cr);
 +        return false;
++    }
 +    if (!d->generate_shared(d->handle, d->parity, (uint32_t)frame_index,
-+                            (uint32_t)c->multiplier, 0, wait_val, sig_val))
++                            (uint32_t)c->multiplier, 0, wait_val, sig_val)) {
++        fprintf(stderr, "VFG-DML: generate_shared(parity=%u sub=%d mult=%d) failed\n",
++                d->parity, frame_index, c->multiplier);
 +        return false;
++    }
 +    CUDA_EXTERNAL_SEMAPHORE_WAIT_PARAMS wt = {0};
 +    wt.params.fence.value = sig_val;
-+    if (cuWaitExternalSemaphoresAsync(&d->ext_fence, &wt, 1, c->stream) != CUDA_SUCCESS)
++    cr = cuWaitExternalSemaphoresAsync(&d->ext_fence, &wt, 1, c->stream);
++    if (cr != CUDA_SUCCESS) {
++        fprintf(stderr, "VFG-DML: gen cuWaitExternalSemaphoresAsync failed (%d)\n", (int)cr);
 +        return false;
++    }
 +
 +    CUDA_MEMCPY2D cp = {0};
 +    cp.srcMemoryType = CU_MEMORYTYPE_ARRAY;
@@ -9168,7 +9188,12 @@ index 0000000000..23ae3c7370
 +    cp.dstPitch = (size_t)dst_pitch;
 +    cp.WidthInBytes = (size_t)c->in_w * 4u;
 +    cp.Height = (size_t)c->in_h;
-+    return cuMemcpy2DAsync(&cp, c->stream) == CUDA_SUCCESS;
++    cr = cuMemcpy2DAsync(&cp, c->stream);
++    if (cr != CUDA_SUCCESS) {
++        fprintf(stderr, "VFG-DML: gen cuMemcpy2DAsync failed (%d)\n", (int)cr);
++        return false;
++    }
++    return true;
 +}
 +#endif
 +
