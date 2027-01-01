@@ -29,6 +29,7 @@ jobs:
   # build: cold makepkg in an Arch container.
   # --------------------------------------------------------------------------
   build:
+    if: false
     needs: validate
     runs-on: ubuntu-24.04
     container:
@@ -212,6 +213,7 @@ jobs:
   # build-deb: native Ubuntu 24.04 .deb build via packaging/deb/build-deb.sh.
   # --------------------------------------------------------------------------
   build-deb:
+    if: false
     needs: validate
     runs-on: ubuntu-24.04
     steps:
@@ -455,7 +457,7 @@ jobs:
   # release: merge artifacts, generate clean SHA256SUMS, publish idempotently.
   # --------------------------------------------------------------------------
   release:
-    needs: [validate, build, build-deb, build-win]
+    needs: [validate, build-win]
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v7

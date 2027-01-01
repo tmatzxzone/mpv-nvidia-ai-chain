@@ -14,6 +14,7 @@
 
 #include "VfgDmlGraphBuilder.h"
 #include <span>
+#include <optional>
 #include "../third_party/directmlx/DirectMLX.h"
 
 #include <algorithm>
