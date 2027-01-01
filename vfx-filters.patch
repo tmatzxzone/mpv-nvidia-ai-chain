@@ -9136,7 +9136,7 @@ index 0000000000..23ae3c7370
 +        return false;
 +    if (!d->has_pair) {
 +        if (!vfg_dml_push_slot(c, d, src0_ptr, src0_pitch, 0u, 1) ||
-+            !vfg_dml_push_slot(c, d, src1_ptr, src1_pitch, 1u, 1))
++            !vfg_dml_push_slot(c, d, src1_ptr, src1_pitch, 1u, 0))
 +            return false;
 +        d->parity = 1u;
 +        d->has_pair = true;
