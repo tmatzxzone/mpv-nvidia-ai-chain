@@ -8851,7 +8851,7 @@ new file mode 100644
 index 0000000000..23ae3c7370
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,949 @@
+@@ -0,0 +1,964 @@
 +// video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation.
 +
@@ -9030,9 +9030,14 @@ index 0000000000..23ae3c7370
 +static int __stdcall vfg_amp_hook_attr(int *value, int attribute, int device)
 +{
 +    int res = g_amp.orig_attr(value, attribute, device);
-+    if (res == 0 && value && attribute == 76 && device == g_amp.device && *value == 6) {
-+        *value = 9;
-+        g_amp.attr_spoofs++;
++    if (res == 0 && value && (attribute == 75 || attribute == 76)) {
++        int before = *value;
++        if (attribute == 76 && device == g_amp.device && *value == 6) {
++            *value = 9;
++            g_amp.attr_spoofs++;
++        }
++        fprintf(stderr, "VFG-AMPERE: attr(%d, dev=%d) %d -> %d\n",
++                attribute, device, before, *value);
 +    }
 +    return res;
 +}
@@ -9167,6 +9172,16 @@ index 0000000000..23ae3c7370
 +    if (!vfg_amp_swap_slot(slot_load, (void *)(uintptr_t)g_amp.orig_load, (void *)(uintptr_t)vfg_amp_hook_load, &g_amp.prot_load)) {
 +        vfg_amp_swap_slot(slot_attr, (void *)(uintptr_t)vfg_amp_hook_attr, (void *)(uintptr_t)g_amp.orig_attr, &g_amp.prot_attr);
 +        return false;
++    }
++    // Also hook cuDeviceGetAttribute in NVVideoEffects.dll if it imports nvcuda.dll.
++    HMODULE core_vfx = GetModuleHandleW(L"NVVideoEffects.dll");
++    if (core_vfx) {
++        void **c_attr = NULL, **c_load = NULL;
++        if (vfg_amp_find_iat(core_vfx, &c_attr, &c_load) && c_attr) {
++            DWORD c_prot = 0;
++            vfg_amp_swap_slot(c_attr, (void *)(uintptr_t)g_amp.orig_attr,
++                              (void *)(uintptr_t)vfg_amp_hook_attr, &c_prot);
++        }
 +    }
 +    g_amp.installed = true;
 +    fprintf(stderr, "VFG-AMPERE: installed SM89->SM86 private fatbin compat on CUDA device %d (SM86)\n", dev);
