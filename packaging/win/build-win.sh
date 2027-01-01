@@ -332,6 +332,7 @@ MSYS2_ARG_CONV_EXCL="--prefix=" meson setup "$srcdir/mpv/build" "$srcdir/mpv" \
     --wrap-mode=nodownload \
     -Dlibmpv=true \
     -Dlibavdevice=disabled \
+    -Ddvda=disabled \
     -Dvfx=enabled \
     -Dvulkan=enabled \
     -Dshaderc=enabled \
