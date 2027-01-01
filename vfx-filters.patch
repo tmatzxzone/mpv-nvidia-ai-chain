@@ -8851,7 +8851,7 @@ new file mode 100644
 index 0000000000..23ae3c7370
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,667 @@
+@@ -0,0 +1,946 @@
 +// video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation.
 +
@@ -8928,6 +8928,250 @@ index 0000000000..23ae3c7370
 +    const void         *last_src[2];
 +    int                 last_pitch[2];
 +};
++
++
++// ── Pure-C port of Veyra's VfgAmpereCompat (SM89 -> SM86 private fatbin copy) ──
++// Derived from Xchen991/RTX30-Broadcast-FrameGen (MIT) via Veyra-NRVideo.
++// Modifies ONLY a private heap copy of SM89 fatbins inside nvVFXVideoFrameGeneration.dll
++// and ONLY the two named nvcuda.dll IAT slots inside that module. Never writes to disk.
++#define VFG_AMP_MAX_FATBIN (32u * 1024u * 1024u)
++
++typedef int (__stdcall *vfg_amp_attr_fn)(int *, int, int);
++typedef int (__stdcall *vfg_amp_load_fn)(void **, const void *);
++typedef int (__stdcall *vfg_amp_ctx_dev_fn)(int *);
++
++static struct {
++    bool               installed;
++    HMODULE            vfg_mod;
++    HMODULE            cuda_mod;
++    int                device;
++    vfg_amp_attr_fn    orig_attr;
++    vfg_amp_load_fn    orig_load;
++    vfg_amp_ctx_dev_fn ctx_dev;
++    void             **slot_attr;
++    void             **slot_load;
++    DWORD              prot_attr;
++    DWORD              prot_load;
++    unsigned           patched_loads;
++    unsigned           attr_spoofs;
++} g_amp;
++
++static uint16_t amp_u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
++static uint32_t amp_u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
++static uint64_t amp_u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
++static void amp_put32(uint8_t *p, uint32_t v) { memcpy(p, &v, 4); }
++
++static bool amp_readable(const void *ptr, size_t n)
++{
++    if (!ptr || n == 0) return false;
++    MEMORY_BASIC_INFORMATION mbi;
++    if (!VirtualQuery(ptr, &mbi, sizeof(mbi))) return false;
++    if (mbi.State != MEM_COMMIT) return false;
++    DWORD p = mbi.Protect & 0xFF;
++    if (p == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
++    const uint8_t *start = (const uint8_t *)mbi.BaseAddress;
++    const uint8_t *req   = (const uint8_t *)ptr;
++    return req >= start && (size_t)(req - start) <= mbi.RegionSize &&
++           n <= mbi.RegionSize - (size_t)(req - start);
++}
++
++static bool amp_retarget_fatbin(const uint8_t *in, size_t size,
++                                uint8_t **out_copy, unsigned *out_containers)
++{
++    *out_copy = NULL;
++    *out_containers = 0;
++    if (size < 16 || size > VFG_AMP_MAX_FATBIN) return false;
++    if (amp_u32(in) != 0xBA55ED50u || amp_u16(in + 4) != 1 || amp_u16(in + 6) != 16)
++        return false;
++    if (amp_u64(in + 8) != (uint64_t)(size - 16))
++        return false;
++
++    uint8_t *copy = (uint8_t *)malloc(size);
++    if (!copy) return false;
++    memcpy(copy, in, size);
++
++    size_t p = 16;
++    unsigned entries = 0, changed = 0;
++    while (p < size) {
++        if (++entries > 4096 || size - p < 64) { free(copy); return false; }
++        uint16_t kind    = amp_u16(in + p);
++        uint16_t version = amp_u16(in + p + 2);
++        uint32_t header  = amp_u32(in + p + 4);
++        uint64_t bytes   = amp_u64(in + p + 8);
++        if ((kind != 1 && kind != 2) || version != 0x101 ||
++            header < 64 || header > 4096 || (header % 8) != 0 ||
++            header > size - p || bytes == 0 || bytes > size - p - header) {
++            free(copy);
++            return false;
++        }
++        uint32_t sm = amp_u32(in + p + 28);
++        size_t payload = p + header;
++        if (sm == 89) {
++            if (kind != 2 || header != 64 || bytes < 64 ||
++                amp_u32(in + payload) != 0x464c457fu ||
++                in[payload + 4] != 2 || in[payload + 5] != 1 ||
++                amp_u16(in + payload + 18) != 190 ||
++                amp_u32(in + payload + 48) != 0x00590559u) {
++                free(copy);
++                return false;
++            }
++            amp_put32(copy + p + 28, 86u);
++            amp_put32(copy + payload + 48, 0x00560556u);
++            changed++;
++        }
++        p = payload + (size_t)bytes;
++    }
++    if (!entries) { free(copy); return false; }
++    *out_copy = copy;
++    *out_containers = changed;
++    return true;
++}
++
++static int __stdcall vfg_amp_hook_attr(int *value, int attribute, int device)
++{
++    int res = g_amp.orig_attr(value, attribute, device);
++    if (res == 0 && value && attribute == 76 && device == g_amp.device && *value == 6) {
++        *value = 9;
++        g_amp.attr_spoofs++;
++    }
++    return res;
++}
++
++static int __stdcall vfg_amp_hook_load(void **module, const void *image)
++{
++    int cur_dev = -1;
++    if (g_amp.ctx_dev(&cur_dev) != 0 || cur_dev != g_amp.device)
++        return g_amp.orig_load(module, image);
++    if (!image || !amp_readable(image, 16))
++        return g_amp.orig_load(module, image);
++    const uint8_t *hdr = (const uint8_t *)image;
++    if (amp_u32(hdr) != 0xBA55ED50u)
++        return g_amp.orig_load(module, image);
++    uint64_t payload = amp_u64(hdr + 8);
++    if (payload > VFG_AMP_MAX_FATBIN - 16)
++        return 200;
++    size_t total = (size_t)payload + 16;
++    if (!amp_readable(image, total))
++        return 200;
++    uint8_t *copy = NULL;
++    unsigned changed = 0;
++    if (!amp_retarget_fatbin(hdr, total, &copy, &changed))
++        return 200;
++    if (changed == 0) {
++        free(copy);
++        return g_amp.orig_load(module, image);
++    }
++    int res = g_amp.orig_load(module, copy);
++    g_amp.patched_loads++;
++    free(copy);
++    return res;
++}
++
++static bool vfg_amp_find_iat(HMODULE mod, void ***out_attr, void ***out_load)
++{
++    *out_attr = NULL;
++    *out_load = NULL;
++    const uint8_t *base = (const uint8_t *)mod;
++    const IMAGE_DOS_HEADER *dos = (const IMAGE_DOS_HEADER *)base;
++    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return false;
++    const IMAGE_NT_HEADERS64 *nt = (const IMAGE_NT_HEADERS64 *)(base + dos->e_lfanew);
++    if (nt->Signature != IMAGE_NT_SIGNATURE ||
++        nt->FileHeader.Machine != IMAGE_FILE_MACHINE_AMD64 ||
++        nt->OptionalHeader.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC ||
++        nt->OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_IMPORT)
++        return false;
++    const IMAGE_DATA_DIRECTORY dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT];
++    if (dir.Size < sizeof(IMAGE_IMPORT_DESCRIPTOR)) return false;
++    const size_t img_sz = nt->OptionalHeader.SizeOfImage;
++    if (dir.VirtualAddress >= img_sz || dir.Size > img_sz - dir.VirtualAddress) return false;
++
++    for (size_t off = 0; off + sizeof(IMAGE_IMPORT_DESCRIPTOR) <= dir.Size; off += sizeof(IMAGE_IMPORT_DESCRIPTOR)) {
++        const IMAGE_IMPORT_DESCRIPTOR *d = (const IMAGE_IMPORT_DESCRIPTOR *)(base + dir.VirtualAddress + off);
++        if (!d->Name && !d->FirstThunk && !d->OriginalFirstThunk) break;
++        if (d->Name >= img_sz) return false;
++        const char *dll = (const char *)(base + d->Name);
++        if (_stricmp(dll, "nvcuda.dll") != 0) continue;
++        if (!d->OriginalFirstThunk || !d->FirstThunk) return false;
++        for (size_t i = 0; i < 65536; i++) {
++            size_t orig_rva = (size_t)d->OriginalFirstThunk + i * 8;
++            size_t iat_rva  = (size_t)d->FirstThunk + i * 8;
++            if (orig_rva + 8 > img_sz || iat_rva + 8 > img_sz) return false;
++            uint64_t val = amp_u64(base + orig_rva);
++            if (!val) break;
++            if (val & IMAGE_ORDINAL_FLAG64) continue;
++            if (val + 2 >= img_sz) return false;
++            const char *fn = (const char *)(base + (size_t)val + 2);
++            if (strcmp(fn, "cuDeviceGetAttribute") == 0)
++                *out_attr = (void **)(uintptr_t)(base + iat_rva);
++            else if (strcmp(fn, "cuModuleLoadData") == 0)
++                *out_load = (void **)(uintptr_t)(base + iat_rva);
++        }
++    }
++    return *out_attr && *out_load;
++}
++
++static bool vfg_amp_swap_slot(void **slot, void *expected, void *desired, DWORD *saved_prot)
++{
++    DWORD prior = 0;
++    if (!VirtualProtect(slot, sizeof(void *), PAGE_READWRITE, &prior))
++        return false;
++    if (*saved_prot == 0) *saved_prot = prior;
++    void *prev = InterlockedCompareExchangePointer(slot, desired, expected);
++    DWORD ignored = 0;
++    VirtualProtect(slot, sizeof(void *), *saved_prot, &ignored);
++    return prev == expected;
++}
++
++static bool vfg_amp_try_install(void)
++{
++    if (g_amp.installed) return true;
++    HMODULE vfg  = GetModuleHandleW(L"nvVFXVideoFrameGeneration.dll");
++    HMODULE cuda = GetModuleHandleW(L"nvcuda.dll");
++    if (!vfg || !cuda) {
++        fprintf(stderr, "VFG-AMPERE: module not loaded (vfg=%p cuda=%p)\\n", (void *)vfg, (void *)cuda);
++        return false;
++    }
++    vfg_amp_attr_fn    fn_attr = (vfg_amp_attr_fn)(uintptr_t)GetProcAddress(cuda, "cuDeviceGetAttribute");
++    vfg_amp_load_fn    fn_load = (vfg_amp_load_fn)(uintptr_t)GetProcAddress(cuda, "cuModuleLoadData");
++    vfg_amp_ctx_dev_fn fn_dev  = (vfg_amp_ctx_dev_fn)(uintptr_t)GetProcAddress(cuda, "cuCtxGetDevice");
++    if (!fn_attr || !fn_load || !fn_dev) return false;
++
++    int dev = -1, major = 0, minor = 0;
++    if (fn_dev(&dev) != 0 || dev < 0) return false;
++    if (fn_attr(&major, 75 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR */, dev) != 0 ||
++        fn_attr(&minor, 76 /* CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR */, dev) != 0)
++        return false;
++    if (!(major == 8 && minor == 6)) {
++        fprintf(stderr, "VFG-AMPERE: device %d is SM%d%d (not SM86) -- skipping\\n", dev, major, minor);
++        return false;
++    }
++
++    void **slot_attr = NULL, **slot_load = NULL;
++    if (!vfg_amp_find_iat(vfg, &slot_attr, &slot_load)) {
++        fprintf(stderr, "VFG-AMPERE: failed to locate nvcuda.dll IAT slots in VFG module\\n");
++        return false;
++    }
++    g_amp.vfg_mod   = vfg;
++    g_amp.cuda_mod  = cuda;
++    g_amp.device    = dev;
++    g_amp.orig_attr = (vfg_amp_attr_fn)(uintptr_t)(*slot_attr);
++    g_amp.orig_load = (vfg_amp_load_fn)(uintptr_t)(*slot_load);
++    g_amp.ctx_dev   = fn_dev;
++    g_amp.slot_attr = slot_attr;
++    g_amp.slot_load = slot_load;
++    g_amp.prot_attr = 0;
++    g_amp.prot_load = 0;
++
++    if (!vfg_amp_swap_slot(slot_attr, (void *)(uintptr_t)g_amp.orig_attr, (void *)(uintptr_t)vfg_amp_hook_attr, &g_amp.prot_attr))
++        return false;
++    if (!vfg_amp_swap_slot(slot_load, (void *)(uintptr_t)g_amp.orig_load, (void *)(uintptr_t)vfg_amp_hook_load, &g_amp.prot_load)) {
++        vfg_amp_swap_slot(slot_attr, (void *)(uintptr_t)vfg_amp_hook_attr, (void *)(uintptr_t)g_amp.orig_attr, &g_amp.prot_attr);
++        return false;
++    }
++    g_amp.installed = true;
++    fprintf(stderr, "VFG-AMPERE: installed SM89->SM86 private fatbin compat on CUDA device %d (SM86)\\n", dev);
++    return true;
++}
 +
 +static HMODULE vfg_dml_load_dll(void)
 +{
@@ -9321,6 +9565,39 @@ index 0000000000..23ae3c7370
 +    if (!loaded) {
 +#ifdef _WIN32
 +        if (c->last_load_err == VFG_ERR_UNSUPPORTED_GPU) {
++            // 1. Prefer single-queue CUDA-only Ampere shim (lowest power, no D3D12/DirectML copy).
++            if (vfg_amp_try_install()) {
++                c->mode = mode;
++                if (pfn_NvVFX_CreateEffect("VideoFrameGeneration", &c->handle) == 0) {
++                    pfn_NvVFX_SetU32(c->handle, "InputWidth", (unsigned int)in_w);
++                    pfn_NvVFX_SetU32(c->handle, "InputHeight", (unsigned int)in_h);
++                    pfn_NvVFX_SetU32(c->handle, "Mode", (unsigned int)c->mode);
++                    pfn_NvVFX_SetU32(c->handle, "FrameMultiplier", (unsigned int)multiplier);
++                    if (multiplier != 0)
++                        pfn_NvVFX_SetU32(c->handle, "FrameIndex", 1);
++                    pfn_NvVFX_SetU32(c->handle, "AutomaticShotChangeDetectionEnabled",
++                                     scene_cut ? 1u : 0u);
++                    if (pfn_NvVFX_SetImage(c->handle, VFG_INPUT0_IMAGE, &c->src_view[0]) == 0 &&
++                        pfn_NvVFX_SetImage(c->handle, VFG_INPUT1_IMAGE, &c->src_view[1]) == 0 &&
++                        pfn_NvVFX_SetImage(c->handle, VFG_OUTPUT_IMAGE, &c->dst_view) == 0) {
++                        pfn_NvVFX_SetCudaStream(c->handle, VFG_CUDA_STREAM, c->stream);
++                        int aret = pfn_NvVFX_Load(c->handle);
++                        if (aret == 0) {
++                            c->backend = VFG_BACKEND_NVVFX_AMPERE;
++                            c->bound_src[0] = c->bound_src[1] = NULL;
++                            c->bound_pitch[0] = c->bound_pitch[1] = 0;
++                            c->ready = true;
++                            fprintf(stderr, "VFG: Ampere CUDA-only init ok (%dx%d mode=%d k=%d fatbins=%u attrSpoofs=%u)\n",
++                                    in_w, in_h, c->mode, multiplier, g_amp.patched_loads, g_amp.attr_spoofs);
++                            return true;
++                        }
++                        fprintf(stderr, "VFG-AMPERE: Load after compat still failed (%d)\n", aret);
++                    }
++                    pfn_NvVFX_DestroyEffect(c->handle);
++                    c->handle = NULL;
++                }
++            }
++            // 2. Fallback to DirectML + HLSL backend.
 +            fprintf(stderr, "VFG: nvvfx returned %d (Ampere/SM86 unsupported) -- trying DirectML fallback\n",
 +                    c->last_load_err);
 +            c->mode = mode;
@@ -9494,7 +9771,9 @@ index 0000000000..23ae3c7370
 +
 +const char *vfg_backend_name(enum vfg_backend backend)
 +{
-+    return backend == VFG_BACKEND_DML ? "dml" : "nvvfx";
++    if (backend == VFG_BACKEND_DML) return "dml";
++    if (backend == VFG_BACKEND_NVVFX_AMPERE) return "nvvfx-ampere";
++    return "nvvfx";
 +}
 +
 +void vfg_destroy(struct vfg_context *c)
@@ -9524,7 +9803,7 @@ new file mode 100644
 index 0000000000..230b3f6e0d
 --- /dev/null
 +++ b/video/filter/vfg_proc.h
-@@ -0,0 +1,63 @@
+@@ -0,0 +1,64 @@
 +// video/filter/vfg_proc.h
 +// VFG (NVIDIA VFX SDK VideoFrameGeneration) engine wrapper.
 +#pragma once
@@ -9540,8 +9819,9 @@ index 0000000000..230b3f6e0d
 +};
 +
 +enum vfg_backend {
-+    VFG_BACKEND_NVVFX = 0,
-+    VFG_BACKEND_DML   = 1,
++    VFG_BACKEND_NVVFX        = 0,
++    VFG_BACKEND_DML          = 1,
++    VFG_BACKEND_NVVFX_AMPERE = 2,
 +};
 +
 +#define VFG_ERR_UNSUPPORTED_GPU (-1999)
