@@ -8851,7 +8851,7 @@ new file mode 100644
 index 0000000000..23ae3c7370
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,946 @@
+@@ -0,0 +1,949 @@
 +// video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation.
 +
@@ -9169,7 +9169,7 @@ index 0000000000..23ae3c7370
 +        return false;
 +    }
 +    g_amp.installed = true;
-+    fprintf(stderr, "VFG-AMPERE: installed SM89->SM86 private fatbin compat on CUDA device %d (SM86)\\n", dev);
++    fprintf(stderr, "VFG-AMPERE: installed SM89->SM86 private fatbin compat on CUDA device %d (SM86)\n", dev);
 +    return true;
 +}
 +
@@ -9509,6 +9509,9 @@ index 0000000000..23ae3c7370
 +        n_modes = 3;
 +    }
 +
++#ifdef _WIN32
++    vfg_amp_try_install();
++#endif
 +    int ret = 0;
 +    bool loaded = false;
 +    for (int t = 0; t < n_modes && !loaded; t++) {
@@ -9591,7 +9594,7 @@ index 0000000000..23ae3c7370
 +                                    in_w, in_h, c->mode, multiplier, g_amp.patched_loads, g_amp.attr_spoofs);
 +                            return true;
 +                        }
-+                        fprintf(stderr, "VFG-AMPERE: Load after compat still failed (%d)\n", aret);
++                        fprintf(stderr, "VFG-AMPERE: Load after compat still failed (%d, fatbins=%u attrSpoofs=%u)\n", aret, g_amp.patched_loads, g_amp.attr_spoofs);
 +                    }
 +                    pfn_NvVFX_DestroyEffect(c->handle);
 +                    c->handle = NULL;
