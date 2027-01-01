@@ -8851,7 +8851,7 @@ new file mode 100644
 index 0000000000..23ae3c7370
 --- /dev/null
 +++ b/video/filter/vfg_proc.c
-@@ -0,0 +1,964 @@
+@@ -0,0 +1,966 @@
 +// video/filter/vfg_proc.c
 +// VFG (VideoFrameGeneration) engine wrapper implementation.
 +
@@ -9587,20 +9587,22 @@ index 0000000000..23ae3c7370
 +            if (vfg_amp_try_install()) {
 +                c->mode = mode;
 +                if (pfn_NvVFX_CreateEffect("VideoFrameGeneration", &c->handle) == 0) {
++                    // Match Veyra VfgBackend.cpp exact call order:
++                    // SetCudaStream -> dims/mode/shotchange -> Src0/Src1 -> Load -> Dst0/Multiplier
++                    pfn_NvVFX_SetCudaStream(c->handle, VFG_CUDA_STREAM, c->stream);
 +                    pfn_NvVFX_SetU32(c->handle, "InputWidth", (unsigned int)in_w);
 +                    pfn_NvVFX_SetU32(c->handle, "InputHeight", (unsigned int)in_h);
 +                    pfn_NvVFX_SetU32(c->handle, "Mode", (unsigned int)c->mode);
-+                    pfn_NvVFX_SetU32(c->handle, "FrameMultiplier", (unsigned int)multiplier);
-+                    if (multiplier != 0)
-+                        pfn_NvVFX_SetU32(c->handle, "FrameIndex", 1);
 +                    pfn_NvVFX_SetU32(c->handle, "AutomaticShotChangeDetectionEnabled",
 +                                     scene_cut ? 1u : 0u);
 +                    if (pfn_NvVFX_SetImage(c->handle, VFG_INPUT0_IMAGE, &c->src_view[0]) == 0 &&
-+                        pfn_NvVFX_SetImage(c->handle, VFG_INPUT1_IMAGE, &c->src_view[1]) == 0 &&
-+                        pfn_NvVFX_SetImage(c->handle, VFG_OUTPUT_IMAGE, &c->dst_view) == 0) {
-+                        pfn_NvVFX_SetCudaStream(c->handle, VFG_CUDA_STREAM, c->stream);
++                        pfn_NvVFX_SetImage(c->handle, VFG_INPUT1_IMAGE, &c->src_view[1]) == 0) {
 +                        int aret = pfn_NvVFX_Load(c->handle);
 +                        if (aret == 0) {
++                            pfn_NvVFX_SetImage(c->handle, VFG_OUTPUT_IMAGE, &c->dst_view);
++                            pfn_NvVFX_SetU32(c->handle, "FrameMultiplier", (unsigned int)multiplier);
++                            if (multiplier != 0)
++                                pfn_NvVFX_SetU32(c->handle, "FrameIndex", 1);
 +                            c->backend = VFG_BACKEND_NVVFX_AMPERE;
 +                            c->bound_src[0] = c->bound_src[1] = NULL;
 +                            c->bound_pitch[0] = c->bound_pitch[1] = 0;
